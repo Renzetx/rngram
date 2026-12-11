@@ -22,6 +22,7 @@ import asyncio
 import bisect
 import logging
 import os
+import time
 from enum import Enum, auto
 from hashlib import sha1
 from io import BytesIO
@@ -101,6 +102,8 @@ class Session:
     STORED_MSG_IDS_MAX_SIZE = 1000 * 2
     CRYPTO_EXECUTOR_WORKERS = 1
     MAX_CONSECUTIVE_IGNORED = 30
+    MAX_RESTART_BACKOFF = 30.0
+    MIN_HEALTHY_UPTIME = 30.0
 
     # TDLib asks for a new pool when the pool is empty or the current salt has under a
     #  minute left, and never more often than once a minute. Both thresholds and the
@@ -168,10 +171,32 @@ class Session:
 
         self.is_started = asyncio.Event()
         self.restart_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+        self._restart_task: asyncio.Task | None = None
+        self._restart_needed: bool = False
+        self._restart_in_start: bool = False
+        self._restart_attempts: int = 0
+        self._started_at: float = 0.0
 
         # Never cleared: a stopped session is replaced rather than started again, since
         #  every caller that stops one then asks `Client.get_session()` to build a fresh one.
         self._must_stay_stopped: bool = False
+
+    def _schedule_restart(self) -> asyncio.Task | None:
+        if self._must_stay_stopped:
+            return None
+
+        self._restart_needed = True
+
+        # Single-flight: never queue duplicate `Session.restart()` tasks onto `restart_lock`.
+        if self.restart_lock.locked():
+            return self._restart_task
+
+        if self._restart_task is not None and not self._restart_task.done():
+            return self._restart_task
+
+        self._restart_task = asyncio.create_task(self.restart())
+        return self._restart_task
 
     @property
     def state(self) -> SessionState:
@@ -199,8 +224,10 @@ class Session:
 
     async def _wait_pending_tasks(self) -> None:
         # A tracked `handle_packet` spawns a tracked `handle_updates`, so one round can
-        #  leave a task behind. Every level is already running, so the loop ends.
-        while self.pending_tasks:
+        #  leave a task behind. Bound the rounds defensively in case a misbehaving task re-spawns.
+        for _ in range(5):
+            if not self.pending_tasks:
+                break
             round_tasks = set(self.pending_tasks)
             _, running = await asyncio.wait(round_tasks, timeout=self.STOP_TIMEOUT)
 
@@ -284,12 +311,14 @@ class Session:
             raise e
         except (OSError, RPCError) as e:
             log.info("Restarting session due to - %s - %s", e.__class__.__name__, e)
-            asyncio.create_task(self.restart())
+            self._restart_attempts += 1
+            self._schedule_restart()
             return
         except Exception as e:
             await self.stop()
             raise e
 
+        self._started_at = time.monotonic()
         await self._set_state(SessionState.STARTED)
         self.is_started.set()
 
@@ -306,6 +335,7 @@ class Session:
         #  stop that arrives while a restart is already between its own `stop()` and
         #  `start()` still counts.
         self._must_stay_stopped = True
+        self._stop_event.set()
 
         await self._stop()
 
@@ -315,6 +345,12 @@ class Session:
             return
 
         await self._set_state(SessionState.STOPPING)
+
+        if self._must_stay_stopped or (
+            self._started_at > 0.0 and (time.monotonic() - self._started_at) >= self.MIN_HEALTHY_UPTIME
+        ):
+            self._restart_attempts = 0
+        self._started_at = 0.0
 
         self.ignore_count = 0
 
@@ -338,16 +374,19 @@ class Session:
 
         self.ping_task_event.set()
 
+        # Close transport before waiting on workers so any blocked `drain()` or `recv()`
+        #  unblocks immediately instead of stalling `_stop()` with `restart_lock` held.
+        if self.connection is not None:
+            await self.connection.close()
+
         if self.ping_task is not None:
-            await self._wait_worker(self.ping_task)
+            await self._wait_worker(self.ping_task, timeout=self.STOP_TIMEOUT)
             self.ping_task = None
 
         self.ping_task_event.clear()
 
-        await self.connection.close()
-
         if self.recv_task is not None:
-            await self._wait_worker(self.recv_task)
+            await self._wait_worker(self.recv_task, timeout=self.STOP_TIMEOUT)
             self.recv_task = None
 
         await self._wait_pending_tasks()
@@ -363,37 +402,82 @@ class Session:
                 log.exception(e)
 
     @staticmethod
-    async def _wait_worker(task: asyncio.Task) -> None:
+    async def _wait_worker(task: asyncio.Task, timeout: float = STOP_TIMEOUT) -> None:
         # `await task` re-raised what a dead worker died with, which aborted `_stop()`
         #  in `STOPPING` for good: every later call failed with `Waited 15s to invoke`.
         #  `asyncio.wait` never raises it. https://docs.python.org/3/library/asyncio-task.html#asyncio.wait
-        await asyncio.wait([task])
+        _, pending = await asyncio.wait([task], timeout=timeout)
+        if pending:
+            task.cancel()
+            await asyncio.wait([task])
 
         if not task.cancelled() and task.exception() is not None:
             log.error("Worker failed before the session stopped", exc_info=task.exception())
 
     async def restart(self):
+        if self._must_stay_stopped:
+            return
+
+        # Coalesce concurrent external/internal callers already covered by an active cycle.
+        if self.restart_lock.locked() and not self._restart_in_start:
+            return
+
         async with self.restart_lock:
-            if self.stored_msg_ids:
-                self.recent_msg_ids = self.stored_msg_ids[:30]
+            current = asyncio.current_task()
+            if self._restart_task is None:
+                self._restart_task = current
+            try:
+                while not self._must_stay_stopped:
+                    if self.stored_msg_ids:
+                        self.recent_msg_ids = self.stored_msg_ids[:30]
 
-            await self._stop()
+                    await self._stop()
 
-            if self._must_stay_stopped:
-                return
+                    if self._must_stay_stopped:
+                        return
 
-            await self.start()
+                    if self._restart_attempts > 0:
+                        delay = min(
+                            float(self.RETRY_DELAY) * (2 ** min(self._restart_attempts - 1, 5)),
+                            self.MAX_RESTART_BACKOFF,
+                        )
+                        try:
+                            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                            return
+                        except asyncio.TimeoutError:
+                            pass
 
-            # `stop()` does not take `restart_lock`, because `start()` calls `stop()` on
-            #  failure and would deadlock on it. So a stop landing inside `start()` is
-            #  undone here rather than prevented.
-            if self._must_stay_stopped:
-                await self._stop()
+                        if self._must_stay_stopped:
+                            return
+
+                    self._restart_needed = False
+                    self._restart_in_start = True
+                    try:
+                        await self.start()
+                    finally:
+                        self._restart_in_start = False
+
+                    # `stop()` does not take `restart_lock`, because `start()` calls `stop()` on
+                    #  failure and would deadlock on it. So a stop landing inside `start()` is
+                    #  undone here rather than prevented.
+                    if self._must_stay_stopped:
+                        await self._stop()
+                        return
+
+                    if not self._restart_needed:
+                        break
+            finally:
+                self._restart_needed = False
+                if self._restart_task is current:
+                    self._restart_task = None
 
     async def handle_packet(self, packet):
+        conn = self.connection
+        if conn is None or conn.protocol is None:
+            return
         try:
             data = await asyncio.get_running_loop().run_in_executor(
-                self.connection.protocol.crypto_executor,
+                conn.protocol.crypto_executor,
                 mtproto.unpack,
                 BytesIO(packet),
                 self.session_id,
@@ -403,7 +487,9 @@ class Session:
         except ValueError as e:
             log.debug(e)
             log.info("Restarting session due to - %s - %s", e.__class__.__name__, e)
-            asyncio.create_task(self.restart())
+            self._schedule_restart()
+            return
+        except (RuntimeError, AttributeError):
             return
 
         messages = data.body.messages if isinstance(data.body, MsgContainer) else [data]
@@ -465,7 +551,7 @@ class Session:
 
                 if self.ignore_count >= self.MAX_CONSECUTIVE_IGNORED:
                     log.info("Restarting session due to - %s - %s", e.__class__.__name__, e)
-                    asyncio.create_task(self.restart())
+                    self._schedule_restart()
 
                 # A container mixes re-sent messages with new ones, so the rest of it,
                 #  the `Pong` that `start()` waits for included, is still handled.
@@ -498,7 +584,10 @@ class Session:
             elif isinstance(msg.body, raw.types.Pong):
                 msg_id = msg.body.msg_id
             else:
-                if self.client is not None:
+                if self.client is not None and self._state in (
+                    SessionState.STARTED,
+                    SessionState.STARTING,
+                ):
                     self._create_tracked_task(self.client.handle_updates(msg.body))
 
             if msg_id in self.results:
@@ -570,7 +659,7 @@ class Session:
                 )
             except OSError as e:
                 log.info("Restarting session due to - %s - %s", e.__class__.__name__, e)
-                asyncio.create_task(self.restart())
+                self._schedule_restart()
                 break
             except RPCError:
                 pass
@@ -613,6 +702,13 @@ class Session:
 
                     log.warning("Server sent transport error: %s (%s)", error_code, error_msg)
 
+                    if error_code == 429:
+                        self._restart_attempts = max(self._restart_attempts, 2)
+                        for result in self.results.values():
+                            if not result.event.is_set():
+                                result.exception = TimeoutError("Transport flood before continuing")
+                                result.event.set()
+
                 if self.is_started.is_set():
                     if packet:
                         error = f"Server sent transport error - {error_code} - ({error_msg})."
@@ -620,7 +716,7 @@ class Session:
                         error = "Server sent a null packet."
 
                     log.info("Restarting session due to - %s", error)
-                    asyncio.create_task(self.restart())
+                    self._schedule_restart()
 
                 break
 
@@ -629,6 +725,10 @@ class Session:
         log.info("NetworkTask stopped")
 
     async def send(self, data: TLObject, wait_response: bool = True, timeout: float = WAIT_TIMEOUT):
+        conn = self.connection
+        if conn is None or conn.protocol is None:
+            raise OSError("Session connection is not available")
+
         message = await self.msg_factory.create(data)
         msg_id = message.msg_id
 
@@ -642,18 +742,22 @@ class Session:
 
         log.debug("Sent: %s", message)
 
-        payload = await asyncio.get_running_loop().run_in_executor(
-            self.connection.protocol.crypto_executor,
-            mtproto.pack,
-            message,
-            self._current_salt(self.client.server_time),
-            self.session_id,
-            self.auth_key,
-            self.auth_key_id,
-        )
+        try:
+            payload = await asyncio.get_running_loop().run_in_executor(
+                conn.protocol.crypto_executor,
+                mtproto.pack,
+                message,
+                self._current_salt(self.client.server_time),
+                self.session_id,
+                self.auth_key,
+                self.auth_key_id,
+            )
+        except (RuntimeError, AttributeError) as e:
+            self.results.pop(msg_id, None)
+            raise OSError("Session connection closed before packing") from e
 
         try:
-            await self.connection.send(payload)
+            await conn.send(payload)
         except OSError as e:
             self.results.pop(msg_id, None)
             raise e
@@ -720,6 +824,17 @@ class Session:
             ) from e
 
         for attempt in range(1, retries + 1):
+            if getattr(self, "_must_stay_stopped", False):
+                raise TimeoutError(f'Session stopped while invoking "{query_name}"')
+
+            if attempt > 1:
+                try:
+                    await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
+                except asyncio.TimeoutError as e:
+                    raise TimeoutError(
+                        f'Waited {self.WAIT_TIMEOUT}s to invoke "{query_name}", and {self} is not started'
+                    ) from e
+
             try:
                 return await self.send(query, timeout=timeout)
             except (FloodWait, FloodPremiumWait) as e:
@@ -737,6 +852,8 @@ class Session:
 
                 await asyncio.sleep(amount)
             except (OSError, InternalServerError, ServiceUnavailable) as e:
+                if getattr(self, "_must_stay_stopped", False):
+                    raise
                 # `TCP.send` raises a bare `TimeoutError`, an `OSError` whose `str()` is
                 #  empty, so without the `repr` fallback the line would end at "due to: ".
                 #  `pyrogram/connection/transport/tcp/tcp.py:505`.

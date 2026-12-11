@@ -536,37 +536,45 @@ class TCP:
             raise TimeoutError("Connection timed out") from e
 
     async def close(self) -> None:
-        async with self.lock:
-            if self._web_carrier is not None:
+        if self._web_carrier is not None:
+            async with self.lock:
                 carrier, self._web_carrier = self._web_carrier, None
-                try:
-                    await carrier.close()
-                except Exception as e:
-                    log.info("WEB proxy close exception: %s %s", type(e).__name__, e)
-                return
+                if carrier is not None:
+                    try:
+                        await carrier.close()
+                    except Exception as e:
+                        log.info("WEB proxy close exception: %s %s", type(e).__name__, e)
+            self.crypto_executor.shutdown(wait=False, cancel_futures=True)
+            return
 
-            if self.writer is None or self.writer.is_closing():
-                log.debug("Close called but writer is already None or closing, skipping")
-                return None
+        # Detach and abort the transport before `self.lock` so a `send()` blocked in
+        #  `writer.drain()` wakes up instead of deadlocking `close()`.
+        writer = self.writer
+        self.writer = None
 
-            try:
-                if self.writer.transport is not None:
-                    self.writer.transport.abort()
+        if writer is None or writer.is_closing():
+            log.debug("Close called but writer is already None or closing, skipping")
+            self.crypto_executor.shutdown(wait=False, cancel_futures=True)
+            return None
 
-                self.writer.close()
-                await asyncio.wait_for(self.writer.wait_closed(), timeout=TCP.TIMEOUT)
-            except asyncio.TimeoutError:
-                log.warning("Disconnect timed out after %ss", TCP.TIMEOUT)
-            except Exception as e:
-                log.info("Close exception: %s %s", type(e).__name__, e)
-            finally:
-                self.writer = None
+        try:
+            if writer.transport is not None:
+                writer.transport.abort()
+
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), timeout=TCP.TIMEOUT)
+        except asyncio.TimeoutError:
+            log.warning("Disconnect timed out after %ss", TCP.TIMEOUT)
+        except Exception as e:
+            log.info("Close exception: %s %s", type(e).__name__, e)
+        finally:
+            self.crypto_executor.shutdown(wait=False, cancel_futures=True)
 
     async def send(self, data: bytes, wait_for_marker: bool = True) -> None:
         async with self.lock:
             if self._web_carrier is None and (self.writer is None or self.writer.is_closing()):
                 log.debug("Send called but writer is None or closing")
-                return None
+                raise OSError("Connection is closed")
 
             if wait_for_marker:
                 log.debug("Waiting for marker event before sending")
@@ -578,9 +586,12 @@ class TCP:
                 log.debug("Marker event received, proceeding with send")
 
             if self._encrypt is not None:
-                data = await asyncio.get_running_loop().run_in_executor(
-                    self.crypto_executor, aes.ctr256_encrypt, data, *self._encrypt
-                )
+                try:
+                    data = await asyncio.get_running_loop().run_in_executor(
+                        self.crypto_executor, aes.ctr256_encrypt, data, *self._encrypt
+                    )
+                except RuntimeError as e:
+                    raise OSError("Crypto executor shut down") from e
 
             log.debug("Sending %d bytes", len(data))
             try:
@@ -591,8 +602,11 @@ class TCP:
                         data = self._records.wrap(data)
 
                     self.writer.write(data)
-                    await self.writer.drain()
+                    await asyncio.wait_for(self.writer.drain(), timeout=TCP.TIMEOUT)
                 log.debug("Send complete")
+            except asyncio.TimeoutError as e:
+                log.error("Send timed out after %ss", TCP.TIMEOUT)
+                raise TimeoutError("Write timed out") from e
             except Exception as e:
                 log.error("Send failed: %s %s", type(e).__name__, e)
                 raise OSError(e) from e
@@ -606,9 +620,12 @@ class TCP:
             data = await self._recv_from_socket(length)
 
         if data is not None and self._decrypt is not None:
-            data = await asyncio.get_running_loop().run_in_executor(
-                self.crypto_executor, aes.ctr256_decrypt, data, *self._decrypt
-            )
+            try:
+                data = await asyncio.get_running_loop().run_in_executor(
+                    self.crypto_executor, aes.ctr256_decrypt, data, *self._decrypt
+                )
+            except RuntimeError:
+                return None
 
         return data
 

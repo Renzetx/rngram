@@ -49,6 +49,7 @@ from pyrogram.errors import (
     ChannelPrivate,
     PersistentTimestampInvalid,
     PersistentTimestampOutdated,
+    RPCError,
     SessionPasswordNeeded,
     Unauthorized,
     VolumeLocNotFound,
@@ -473,6 +474,7 @@ class Client(Methods):
 
         self._app_config: raw.types.help.AppConfig | None = None
         self.__config: raw.types.Config | None = None
+        self._diff_semaphore: asyncio.Semaphore | None = None
 
     def __enter__(self):
         return self.start()
@@ -511,6 +513,12 @@ class Client(Methods):
         self.message_cache.reset_lock()
         self.topic_cache.reset_lock()
         self.sticker_set_name_cache.reset_lock()
+        self._diff_semaphore = None
+
+    def _get_diff_semaphore(self) -> asyncio.Semaphore:
+        if self._diff_semaphore is None:
+            self._diff_semaphore = asyncio.Semaphore(3)
+        return self._diff_semaphore
 
     async def updates_watchdog(self):
         while True:
@@ -940,33 +948,36 @@ class Client(Methods):
 
                     if not isinstance(message, raw.types.MessageEmpty):
                         try:
-                            diff = await self.invoke(
-                                raw.functions.updates.GetChannelDifference(
-                                    channel=await self.resolve_peer(
-                                        utils.get_channel_id(channel_id)
+                            async with self._get_diff_semaphore():
+                                diff = await self.invoke(
+                                    raw.functions.updates.GetChannelDifference(
+                                        channel=await self.resolve_peer(
+                                            utils.get_channel_id(channel_id)
+                                        ),
+                                        filter=raw.types.ChannelMessagesFilter(
+                                            ranges=[
+                                                raw.types.MessageRange(
+                                                    min_id=update.message.id, max_id=update.message.id
+                                                )
+                                            ]
+                                        ),
+                                        pts=update.pts - update.pts_count,
+                                        limit=update.pts,
+                                        force=False,
                                     ),
-                                    filter=raw.types.ChannelMessagesFilter(
-                                        ranges=[
-                                            raw.types.MessageRange(
-                                                min_id=update.message.id, max_id=update.message.id
-                                            )
-                                        ]
-                                    ),
-                                    pts=update.pts - update.pts_count,
-                                    limit=update.pts,
-                                    force=False,
+                                    retries=2,
+                                    timeout=5.0,
+                                    sleep_threshold=0,
                                 )
-                            )
                         # The difference only fills in the min peers, so the update is
-                        #  dispatched with what is known when it fails. `Session.invoke()`
-                        #  retries a 500 such as `PERSISTENT_TIMESTAMP_OUTDATED` and then
-                        #  raises `TimeoutError` instead, which would otherwise escape and
-                        #  drop this update together with the rest of the batch.
+                        #  dispatched with what is known when it fails.
                         except (
                             ChannelPrivate,
                             PersistentTimestampOutdated,
                             PersistentTimestampInvalid,
                             TimeoutError,
+                            OSError,
+                            RPCError,
                         ):
                             pass
                         else:
@@ -988,11 +999,18 @@ class Client(Methods):
                 UpdateState(0, updates.pts, None, updates.date, None)
             )
 
-            diff = await self.invoke(
-                raw.functions.updates.GetDifference(
-                    pts=updates.pts - updates.pts_count, date=updates.date, qts=-1
-                )
-            )
+            try:
+                async with self._get_diff_semaphore():
+                    diff = await self.invoke(
+                        raw.functions.updates.GetDifference(
+                            pts=updates.pts - updates.pts_count, date=updates.date, qts=-1
+                        ),
+                        retries=2,
+                        timeout=8.0,
+                        sleep_threshold=3,
+                    )
+            except (TimeoutError, OSError, RPCError):
+                return
 
             users = {u.id: u for u in diff.users}
             chats = {c.id: c for c in diff.chats}
